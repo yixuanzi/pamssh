@@ -80,3 +80,32 @@ test('examples/config.example.json is valid', async () => {
   assert.equal(resolveTarget(cfg, 'web-01').username, 'alice@root@10.0.0.11');
   assert.equal(resolveTarget(cfg, 'build-01').mode, 'exec');
 });
+
+test('direct targets: endpoint, defaults, required credential, no PAM server needed', () => {
+  const cred = 'cred_abcdefghijklmnopqrstuvwx';
+  const cfg = parseConfig({
+    targets: {
+      db: { connection: 'direct', host: 'db.internal', account: 'ops', credential: cred, hostFingerprint: 'SHA256:abcdEFGH+/12' },
+      alt: { connection: 'direct', host: '10.0.0.5', port: 2222, account: 'deploy', credential: cred, readyTimeoutMs: 5000 },
+    },
+  });
+  assert.deepEqual(cfg.pamServers, {});
+  const db = resolveTarget(cfg, 'db');
+  assert.equal(db.connection, 'direct');
+  assert.equal(db.pamServer, null);
+  assert.equal(db.username, 'ops');
+  assert.deepEqual([db.endpoint.host, db.endpoint.port, db.endpoint.readyTimeoutMs], ['db.internal', 22, 30000]);
+  assert.deepEqual(db.endpoint.hostFingerprints, ['SHA256:abcdEFGH+/12']);
+  const alt = resolveTarget(cfg, 'alt');
+  assert.deepEqual([alt.endpoint.port, alt.endpoint.readyTimeoutMs], [2222, 5000]);
+
+  assert.throws(() => parseConfig({ targets: { db: { connection: 'direct', host: 'h', account: 'a' } } }), /required for a direct connection/);
+  assert.throws(() => parseConfig({ targets: { db: { connection: 'direct', host: 'h', account: 'a', credential: 'hunter2' } } }), /credential id/);
+  assert.throws(() => parseConfig({ targets: { db: { connection: 'direct', host: 'h', account: 'a', credential: cred, hostFingerprint: 'nope' } } }), /SHA256/);
+  assert.throws(() => parseConfig({ targets: { web: { host: 'h', account: 'a' } } }), /no PAM server is configured/);
+  // PAM targets are unchanged and the default connection
+  const mixed = parseConfig({ ...base(), targets: { ...base().targets, db: { connection: 'direct', host: 'h', account: 'a', credential: cred } } });
+  assert.equal(resolveTarget(mixed, 'web').connection, 'pam');
+  assert.equal(resolveTarget(mixed, 'web').endpoint, mixed.pamServers.pam);
+  assert.equal(mixed.targets.db.pam, undefined);
+});

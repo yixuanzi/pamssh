@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { parseArgs } from 'node:util';
-import { ConfigError, exampleConfig, loadConfig, resolveConfigPath } from './config.js';
+import { ConfigError, ConfigSchema, exampleConfig, loadConfig, resolveConfigPath } from './config.js';
+import { CredentialStore, inspectPrivateKey } from './credentials.js';
+import { expandPath } from './paths.js';
 import { listAgentIdentities } from './agent.js';
 import { createLogger } from './logger.js';
 import { resolveAgentSocket } from './paths.js';
@@ -23,8 +25,13 @@ Usage: pamssh-mcp <command> [options]
 Commands:
   init                 Create a config file with fresh MCP and admin tokens
   keys                 List keys in the SSH agent (1Password) with fingerprints
-  targets              List configured targets and their PAM login strings
+  targets              List configured targets and their login strings
   test <target>        Log in to a target and run a check command
+  credential           Manage the passwords / private keys of direct-connection targets:
+    credential set <target> --password       prompt for the password (or read it from stdin)
+    credential set <target> --key <file>     store a private key (passphrase prompted if encrypted)
+    credential list                          list stored credentials (never shows secrets)
+    credential rm <id>                       delete a stored credential
   serve                Run the Streamable HTTP MCP server and the admin UI (/admin) in the
                        foreground. Only one instance runs at a time; manage it with:
     serve start          start it in the background (through the user service if installed)
@@ -44,6 +51,8 @@ Options:
       --command <cmd>  test: command to run (default: id; hostname; pwd)
       --session <name> test: session name
       --socket <path>  keys: SSH agent socket to query
+      --password       credential set: use password authentication
+      --key <file>     credential set: use this private key file
       --admin          token: use the admin UI token instead of the MCP token
       --rotate         token: generate and store a new token
   -f, --force          init: overwrite an existing config
@@ -59,6 +68,8 @@ const OPTIONS = {
   command: { type: 'string' },
   session: { type: 'string' },
   socket: { type: 'string' },
+  password: { type: 'boolean' },
+  key: { type: 'string' },
   'no-service': { type: 'boolean' }, // serve start: spawn directly even if a service is installed
   rotate: { type: 'boolean' },
   admin: { type: 'boolean' },
@@ -69,6 +80,46 @@ const OPTIONS = {
 };
 
 const newToken = () => randomBytes(32).toString('base64url');
+
+/** Read a secret: hidden prompt on a terminal, otherwise all of stdin (one trailing newline dropped). */
+async function readSecret(prompt) {
+  const { stdin, stderr } = process;
+  if (!stdin.isTTY) {
+    const chunks = [];
+    for await (const c of stdin) chunks.push(c);
+    return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+  }
+  stderr.write(prompt);
+  stdin.setRawMode(true);
+  stdin.resume();
+  stdin.setEncoding('utf8');
+  return new Promise((resolve, reject) => {
+    let value = '';
+    const done = (err) => {
+      stdin.setRawMode(false);
+      stdin.pause();
+      stdin.removeListener('data', onData);
+      stderr.write('\n');
+      if (err) reject(err); else resolve(value);
+    };
+    const onData = (chunk) => {
+      for (const ch of chunk) {
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') return done();
+        if (ch === '\u0003') return done(new Error('cancelled'));
+        if (ch === '\u007f' || ch === '\b') value = value.slice(0, -1);
+        else value += ch;
+      }
+      return undefined;
+    };
+    stdin.on('data', onData);
+  });
+}
+
+/** Credential store as configured in a raw (possibly not yet valid) config file. */
+function credentialStoreOf(raw) {
+  const cfg = ConfigSchema.shape.credentials.parse(raw.credentials);
+  return CredentialStore.fromConfig({ ...cfg, file: expandPath(cfg.file) });
+}
 
 function writeJsonPrivate(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -137,9 +188,10 @@ Next steps:
     const { manager } = makeRuntime({ ...values, 'log-level': 'error' });
     const rows = manager.listTargets().map((t) => {
       const full = manager.target(t.id);
-      return { id: t.id, login: `ssh ${full.username}@${full.pamServer.host} -p ${full.pamServer.port}`, mode: t.mode, description: t.description };
+      const via = full.connection === 'direct' ? `direct, ${manager.credentials.meta(full.credential)?.type ?? 'credential missing!'}` : `PAM ${full.pam}`;
+      return { id: t.id, login: `ssh ${full.username}@${full.endpoint.host} -p ${full.endpoint.port}`, via, mode: t.mode, description: t.description };
     });
-    for (const r of rows) console.log(`${r.id}\n  ${r.login}\n  mode: ${r.mode}${r.description ? `\n  ${r.description}` : ''}`);
+    for (const r of rows) console.log(`${r.id}\n  ${r.login}\n  connection: ${r.via} · mode: ${r.mode}${r.description ? `\n  ${r.description}` : ''}`);
     await manager.closeAll();
   },
 
@@ -148,10 +200,12 @@ Next steps:
     if (!targetId) throw new Error('usage: pamssh-mcp test <target> [--command "..."]');
     const { manager, logger } = makeRuntime(values);
     const t = manager.target(targetId);
-    logger.info(`logging in: ssh ${t.username}@${t.pamServer.host} -p ${t.pamServer.port} (agent: ${manager.agentSocketFor(t.pamServer).path})`);
+    logger.info(t.connection === 'direct'
+      ? `logging in directly: ssh ${t.username}@${t.endpoint.host} -p ${t.endpoint.port} (credential ${t.credential})`
+      : `logging in: ssh ${t.username}@${t.endpoint.host} -p ${t.endpoint.port} (agent: ${manager.agentSocketFor(t.pamServer).path})`);
     try {
       const status = await manager.openSession(targetId, values.session);
-      logger.info(`connected; PAM host key ${status.hostKey}`);
+      logger.info(`connected; ${t.connection === 'direct' ? 'server' : 'PAM'} host key ${status.hostKey}`);
       const r = await manager.exec(targetId, values.command || 'id; hostname; pwd', { session: values.session, actor: { client: 'cli' } });
       console.log(r.output);
       console.log(`\n[exit=${r.exitCode} ${r.durationMs}ms cwd=${r.cwd ?? 'n/a'}]`);
@@ -159,6 +213,74 @@ Next steps:
     } finally {
       await manager.closeAll();
     }
+  },
+
+  async credential(values, positionals) {
+    const [action, arg, ...extra] = positionals;
+    const file = resolveConfigPath(values.config);
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (err) { throw new ConfigError(err.message, file); }
+    const raw = JSON.parse(text);
+    const creds = credentialStoreOf(raw);
+    const usedBy = (id) => Object.entries(raw.targets ?? {}).filter(([, t]) => t?.credential === id).map(([tid]) => tid);
+
+    if (action === 'list' && !arg) {
+      const all = creds.list();
+      console.log(`credential store: ${creds.file}\nencryption key:   ${creds.describe().keyLocation}`);
+      if (!all.length) { console.log('\n(no credentials)'); return; }
+      for (const c of all) {
+        const what = c.type === 'password' ? 'password' : `private key ${c.keyType} ${c.fingerprint}${c.encrypted ? ' (passphrase)' : ''}`;
+        const users = usedBy(c.id);
+        console.log(`\n${c.id}\n  ${what}\n  created: ${c.createdAt}\n  used by: ${users.join(', ') || '(none)'}`);
+      }
+      return;
+    }
+    if (action === 'rm' && arg && !extra.length) {
+      const users = usedBy(arg);
+      if (users.length) throw new Error(`${arg} is used by target(s) ${users.join(', ')}; set another credential on them first`);
+      if (!creds.remove(arg)) throw new Error(`no credential ${arg}`);
+      console.error(`removed ${arg}`);
+      return;
+    }
+    if (action !== 'set' || !arg || extra.length || Boolean(values.password) === Boolean(values.key)) {
+      throw new Error('usage: pamssh-mcp credential set <target> (--password | --key <file>) | credential list | credential rm <id>');
+    }
+    const target = raw.targets?.[arg];
+    if (!target) throw new ConfigError(`no target "${arg}"`, file);
+    if (target.connection !== 'direct') {
+      throw new ConfigError(`target "${arg}" logs in through PAM; set "connection": "direct" on it first`, file);
+    }
+    let input;
+    if (values.password) {
+      const password = await readSecret(`Password for ${target.account}@${target.host}: `);
+      if (process.stdin.isTTY && password !== await readSecret('Repeat password: ')) throw new Error('passwords do not match');
+      input = { type: 'password', password };
+    } else {
+      const privateKey = fs.readFileSync(expandPath(values.key), 'utf8');
+      let passphrase;
+      try {
+        inspectPrivateKey(privateKey);
+      } catch (err) {
+        if (!/passphrase is required/.test(err.message)) throw err;
+        passphrase = await readSecret(`Passphrase for ${values.key}: `);
+      }
+      input = { type: 'privateKey', privateKey, passphrase };
+    }
+    const meta = await creds.create(input);
+    const previous = target.credential;
+    target.credential = meta.id;
+    const store = new ConfigStore(file, null, text);
+    try {
+      store.save(raw, { baseVersion: store.version });
+    } catch (err) {
+      creds.remove(meta.id);
+      if (err.issues) throw new ConfigError(`not saved, the config has other problems:\n${err.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`).join('\n')}`, file);
+      throw err;
+    }
+    if (previous && previous !== meta.id && !usedBy(previous).length) creds.remove(previous);
+    console.error(`stored ${meta.type === 'password' ? 'password' : `private key ${meta.fingerprint}`} as ${meta.id} for target "${arg}" `
+      + `(encrypted; key in ${creds.describe().keyLocation}).\n`
+      + 'A running server uses it after "reload" in the admin UI or a restart.');
   },
 
   async serve(values, positionals) {

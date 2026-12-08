@@ -63,14 +63,25 @@ function spawnShell(shell, { pty }) {
  * @param {string} [o.otpCode='123456']
  * @param {number} [o.loginDelayMs=0]  simulate a multi-hop login: the target
  *   shell starts after this delay and input received before that is dropped.
+ * @param {Record<string, {password?: string, authorizedKeys?: string[], kbdPassword?: boolean}>} [o.directUsers]
+ *   Also act as a plain sshd for these login names (no "@" in the user name):
+ *   password and/or public key authentication; `kbdPassword` asks for the
+ *   password through keyboard-interactive ("Password:") instead of the
+ *   password method, like sshd with KbdInteractiveAuthentication.
  */
 export async function startMockPam({
   port = 0, host = '127.0.0.1', authorizedKeys, pamUsers = [], allowExec = true, pty = true,
   shell = '/bin/bash', banner = 'Mock PAM gateway: session is being recorded.\r\n', log = () => {},
-  secondFactor = 'none', otpCode = '123456', loginDelayMs = 0,
+  secondFactor = 'none', otpCode = '123456', loginDelayMs = 0, directUsers = {},
 } = {}) {
   const droppedInput = [];
-  const allowed = parseAuthorized(authorizedKeys);
+  const allowed = parseAuthorized(authorizedKeys ?? []);
+  const direct = Object.fromEntries(Object.entries(directUsers).map(([u, d]) => [u, { ...d, keys: parseAuthorized(d.authorizedKeys ?? []) }]));
+  const keyMatches = (keys, ctx) => keys.find((k) => k.type === ctx.key.algo
+    && k.getPublicSSH().length === ctx.key.data.length
+    && timingSafeEqual(k.getPublicSSH(), ctx.key.data));
+  const passwordMatches = (want, got) => typeof want === 'string' && Buffer.byteLength(want) === Buffer.byteLength(got ?? '')
+    && timingSafeEqual(Buffer.from(want), Buffer.from(got ?? ''));
   const hostKey = utils.generateKeyPairSync('ed25519').private;
   const logins = [];
   const kbdAnswers = [];
@@ -82,10 +93,31 @@ export async function startMockPam({
     const complete = (ctx, who) => {
       login = { ...who, at: new Date() };
       logins.push(login);
-      log(`login ${who.pamUser} -> ${who.account}@${who.target}`);
+      log(who.pamUser ? `login ${who.pamUser} -> ${who.account}@${who.target}` : `direct login ${who.account} (${who.method})`);
       ctx.accept();
     };
     client.on('authentication', (ctx) => {
+      const du = direct[ctx.username];
+      if (du) {
+        const methods = [...(du.keys.length ? ['publickey'] : []), ...(du.password ? [du.kbdPassword ? 'keyboard-interactive' : 'password'] : [])];
+        const who = { pamUser: null, account: ctx.username, target: 'direct', method: ctx.method };
+        if (ctx.method === 'password' && !du.kbdPassword) {
+          return passwordMatches(du.password, ctx.password) ? complete(ctx, who) : ctx.reject(methods);
+        }
+        if (ctx.method === 'keyboard-interactive' && du.kbdPassword) {
+          return ctx.prompt([{ prompt: 'Password: ', echo: false }], (answers) => {
+            kbdAnswers.push(answers);
+            if (passwordMatches(du.password, answers[0])) complete(ctx, who);
+            else ctx.reject(methods);
+          });
+        }
+        if (ctx.method === 'publickey' && keyMatches(du.keys, ctx)) {
+          if (!ctx.signature) return ctx.accept();
+          const key = keyMatches(du.keys, ctx);
+          return key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true ? complete(ctx, who) : ctx.reject(methods);
+        }
+        return ctx.reject(methods);
+      }
       const parts = ctx.username.split('@');
       if (parts.length !== 3 || parts.some((p) => !p)) {
         log(`reject username format "${ctx.username}"`);

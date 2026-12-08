@@ -3,9 +3,9 @@ import path from 'node:path';
 import { fingerprintOfBlob } from './agent.js';
 
 /**
- * Host key verification for PAM gateways.
+ * Host key verification for PAM gateways and directly connected targets.
  *
- * 1. If the PAM server config pins `hostFingerprint`, the key must match it.
+ * 1. If the config pins `hostFingerprint` (PAM server or direct target), the key must match it.
  * 2. Otherwise the key must match what was recorded in the known-hosts store.
  * 3. Unknown hosts are recorded on first use when `trustOnFirstUse` is on,
  *    and refused otherwise. A changed key is always refused.
@@ -67,7 +67,7 @@ export class HostKeyStore {
         ok: false,
         fingerprint,
         reason: `unknown host key ${fingerprint} for ${hostId} and trustOnFirstUse is disabled; `
-          + 'pin it with pamServers.<id>.hostFingerprint',
+          + 'pin it with hostFingerprint (on the PAM server, or on the target for a direct connection)',
       };
     }
     data[hostId] = [fingerprint];

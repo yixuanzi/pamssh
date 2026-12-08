@@ -280,6 +280,31 @@ Windows 任务用 XML 而不是 `schtasks /SC ONLOGON`：后者注册的是“�
 
 服务名随配置目录变化：默认目录是 `io.github.pamssh-mcp` / `pamssh-mcp`，其它目录追加目录哈希，避免多套配置互相覆盖。
 
+### 4.11 直连目标与本地凭据库
+
+`targets.<id>.connection` 取 `pam`（默认）或 `direct`。两种目标在会话层完全一样（同一个 shell / exec 运行器、策略、审计、会话上限），区别只在建立 SSH 连接这一步：`resolveTarget` 给每个目标算出一个 `endpoint`（PAM 目标就是它的 PAM 服务器，直连目标是 `host:port` 加默认超时），`connectSsh` 按连接方式选认证材料：
+
+| | PAM | 直连 |
+| --- | --- | --- |
+| 连到 | PAM 网关 | 目标本身 |
+| SSH 用户名 | 模板拼出的登录串 | `account` |
+| 认证 | 1Password agent 签名（`SelectiveAgent`）| 凭据库里的密码或私钥 |
+| keyboard-interactive | 只接受空轮次 | 另外只回答一次“Password:”类不回显提示，第二轮即判定密码错误，不重试（避免累计失败次数）；OTP 等提示直接报错 |
+| 主机指纹 | `pamServers.<id>.hostFingerprint` 或 TOFU | `targets.<id>.hostFingerprint` 或 TOFU，同一个指纹库 |
+
+**凭据不进配置文件。** 配置文件会被备份（30 份）、在管理页面以 JSON 展示、可能被复制到别处，所以只存一个随机的 `cred_…` ID。秘密在 `credentials.json`（0600）里，每条用 AES-256-GCM 单独加密，`pamssh-mcp:credential:<id>:<type>` 作为附加认证数据，防止把一条凭据的密文挪到另一个 ID 下。文件里另外只有类型、私钥类型和指纹、录入时间。
+
+**主密钥放在哪里**（`credentials.keyStore`）：
+
+- `keychain`（macOS 上的 `auto`）：256 位随机密钥以通用密码形式存进登录钥匙串，服务名 `pamssh-mcp`，账户名带凭据库路径的哈希（多套配置互不干扰）。写入用 `security -i` 从标准输入读命令，密钥不出现在 `ps` 可见的参数里；读取用 `security find-generic-password -w`。这样凭据库文件被复制、同步或进了备份也无法解密。
+- `file`（其他系统上的 `auto`）：凭据库旁的 `credentials.key`（0600）。只防文件单独泄露，不防同一用户下的其他进程。
+
+不会在已有凭据时悄悄生成新密钥：密钥丢失时报错并提示重新设置，而不是让旧凭据永久无法解密却看起来正常。`keyStore` 与凭据库记录的不一致时同样报错。
+
+**与草稿 / 保存流程的配合。** 管理页面录入凭据时立即加密入库并返回 ID，草稿只改 ID；放弃修改则草稿回到旧 ID。保存配置时检查直连目标引用的 ID 是否存在（schema 看不到凭据库，所以在管理页面的校验和保存里额外检查）。保存后清理既不被当前配置、也不被任何备份引用，且录入超过一天的凭据：一天的宽限保护尚未保存的草稿，保留备份引用的凭据让“恢复备份”仍然可用。API 永远不返回秘密本身。
+
+**取舍。** 直连没有 PAM 的授权、录像和命令审计，只有本地 JSONL 审计；托管的凭据和解密它的密钥都在本机同一用户下。这适合个人实验环境、尚未接入 PAM 的机器，不适合替代 PAM 管控的生产资产。
+
 ---
 
 ## 5. 局限与后续

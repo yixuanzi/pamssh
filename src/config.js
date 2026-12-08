@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { configDir, defaultConfigPath, expandPath } from './paths.js';
+import { CREDENTIAL_ID_RE } from './credentials.js';
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/]+=*$/;
@@ -64,15 +65,34 @@ const ShellSchema = z.object({
   settleMs: positiveInt().default(1500),
 }).strict();
 
+/** Connection settings of direct targets that are not set per target. */
+export const DIRECT_DEFAULTS = { port: 22, readyTimeoutMs: 30_000, keepaliveIntervalMs: 15_000, keepaliveCountMax: 4 };
+
 const TargetSchema = z.object({
-  /** Key in `pamServers`; optional when only one PAM server is configured. */
+  /**
+   * pam:    log in through a PAM gateway (pamServers) with the 1Password key;
+   * direct: SSH straight to host:port as `account` with a password / private key
+   *         kept in the local credential store (see `credentials`).
+   */
+  connection: z.enum(['pam', 'direct']).default('pam'),
+  /** Key in `pamServers`; optional when only one PAM server is configured. (pam) */
   pam: z.string().optional(),
-  /** Target asset as the PAM gateway knows it (hostname / IP / asset name). */
+  /** pam: target asset as the PAM gateway knows it; direct: SSH host name / IP. */
   host: z.string().min(1),
-  /** Account on the target that the PAM gateway logs in as. */
+  /** pam: account the PAM gateway logs in as; direct: SSH login user. */
   account: z.string().min(1),
-  /** Full SSH login string override; bypasses usernameTemplate. */
+  /** Full SSH login string override; bypasses usernameTemplate. (pam) */
   username: z.string().min(1).optional(),
+  /** SSH port. (direct) */
+  port: z.number().int().min(1).max(65535).optional(),
+  /** Id of the password / private key in the local credential store. (direct) */
+  credential: z.string().regex(CREDENTIAL_ID_RE, 'must be a credential id (cred_...)').optional(),
+  /** Pinned SSH host key fingerprint(s) of the target. (direct) */
+  hostFingerprint: z.union([z.string(), z.array(z.string())]).optional(),
+  /** Covers TCP connect + handshake + authentication. (direct) */
+  readyTimeoutMs: positiveInt().optional(),
+  /** Passed through to ssh2 `algorithms` for old servers. (direct) */
+  algorithms: z.record(z.string(), z.unknown()).optional(),
   description: z.string().default(''),
   tags: z.array(z.string()).default([]),
   /**
@@ -125,17 +145,20 @@ const ConfigSchema = z.object({
   }).strict().prefault({}),
   hostKeys: z.object({
     file: z.string().default(() => path.join(configDir(), 'known_hosts.json')),
-    /** Record an unknown PAM host key on first connect instead of refusing. */
+    /** Record an unknown SSH host key on first connect instead of refusing. */
     trustOnFirstUse: z.boolean().default(true),
   }).strict().prefault({}),
+  /** Local store for the passwords / private keys of direct targets (never in this file). */
+  credentials: z.object({
+    file: z.string().default(() => path.join(configDir(), 'credentials.json')),
+    /** Where the encryption key lives: auto = macOS keychain on macOS, a 0600 key file elsewhere. */
+    keyStore: z.enum(['auto', 'keychain', 'file']).default('auto'),
+  }).strict().prefault({}),
   logLevel: z.enum(['error', 'warn', 'info', 'debug']).optional(),
-  pamServers: z.record(z.string().regex(ID_RE, 'invalid id'), PamServerSchema),
-  targets: z.record(z.string().regex(ID_RE, 'invalid id'), TargetSchema),
+  pamServers: z.record(z.string().regex(ID_RE, 'invalid id'), PamServerSchema).default({}),
+  targets: z.record(z.string().regex(ID_RE, 'invalid id'), TargetSchema).default({}),
 }).strict().superRefine((cfg, ctx) => {
   const pamIds = Object.keys(cfg.pamServers);
-  if (pamIds.length === 0) {
-    ctx.addIssue({ code: 'custom', path: ['pamServers'], message: 'at least one PAM server is required' });
-  }
   if (/^\/admin(\/|$)/.test(cfg.server.path) || cfg.server.path === '/healthz') {
     ctx.addIssue({ code: 'custom', path: ['server', 'path'], message: 'conflicts with the built-in /admin or /healthz routes' });
   }
@@ -155,7 +178,18 @@ const ConfigSchema = z.object({
     }
   }
   for (const [id, t] of Object.entries(cfg.targets)) {
-    if (t.pam === undefined && pamIds.length !== 1) {
+    if (t.connection === 'direct') {
+      if (t.credential === undefined) {
+        ctx.addIssue({ code: 'custom', path: ['targets', id, 'credential'], message: 'required for a direct connection (set a password or private key)' });
+      }
+      for (const fp of toArray(t.hostFingerprint)) {
+        if (!FINGERPRINT_RE.test(fp)) {
+          ctx.addIssue({ code: 'custom', path: ['targets', id, 'hostFingerprint'], message: `"${fp}" must look like SHA256:xxxx` });
+        }
+      }
+    } else if (t.pam === undefined && pamIds.length === 0) {
+      ctx.addIssue({ code: 'custom', path: ['targets', id, 'pam'], message: 'no PAM server is configured: add one, or use a direct connection' });
+    } else if (t.pam === undefined && pamIds.length !== 1) {
       ctx.addIssue({ code: 'custom', path: ['targets', id, 'pam'], message: 'required when more than one PAM server is configured' });
     } else if (t.pam !== undefined && !cfg.pamServers[t.pam]) {
       ctx.addIssue({ code: 'custom', path: ['targets', id, 'pam'], message: `unknown PAM server "${t.pam}"` });
@@ -206,7 +240,9 @@ export const ENV_OVERRIDES = {
 };
 
 const ZH_MESSAGES = [
-  [/^at least one PAM server is required$/, '至少需要配置一个 PAM 服务器'],
+  [/^no PAM server is configured: add one, or use a direct connection$/, '还没有配置 PAM 服务器：先添加一个，或把连接方式改为直连'],
+  [/^required for a direct connection \(set a password or private key\)$/, '直连必须设置登录凭据（密码或私钥）'],
+  [/^must be a credential id \(cred_\.\.\.\)$/, '必须是凭据 ID（cred_...），请在管理页面或用 `pamssh-mcp credential set` 设置'],
   [/^must differ from server\.authToken$/, '不能与 server.authToken（MCP 令牌）相同'],
   [/^conflicts with the built-in \/admin or \/healthz routes$/, '与内置的 /admin、/healthz 路径冲突'],
   [/^"(.*)" must look like SHA256:xxxx$/, '"$1" 格式应为 SHA256:xxxx（ssh-keygen -lf / pamssh-mcp keys 输出的格式）'],
@@ -265,12 +301,15 @@ function normalize(cfg, file) {
   }
   for (const [id, t] of Object.entries(cfg.targets)) {
     t.id = id;
-    t.pam = t.pam ?? pamIds[0];
+    if (t.connection === 'pam') t.pam = t.pam ?? pamIds[0];
+    t.hostFingerprints = toArray(t.hostFingerprint);
+    delete t.hostFingerprint;
   }
   for (const [id, pam] of Object.entries(cfg.pamServers)) pam.id = id;
 
   cfg.audit.file = expandPath(cfg.audit.file);
   cfg.hostKeys.file = expandPath(cfg.hostKeys.file);
+  cfg.credentials.file = expandPath(cfg.credentials.file);
   if (process.env.PAMSSH_MCP_TOKEN) cfg.server.authToken = process.env.PAMSSH_MCP_TOKEN;
   if (process.env.PAMSSH_ADMIN_TOKEN) cfg.server.adminToken = process.env.PAMSSH_ADMIN_TOKEN;
   if (process.env.PAMSSH_LOG_LEVEL) cfg.logLevel = process.env.PAMSSH_LOG_LEVEL;
@@ -306,18 +345,37 @@ export function loadConfig(explicit) {
 export function resolveTarget(cfg, targetId) {
   const target = cfg.targets[targetId];
   if (!target) return undefined;
-  const pam = cfg.pamServers[target.pam];
   const d = cfg.defaults;
-  const username = target.username ?? renderUsername(pam.usernameTemplate, {
-    pamUser: pam.user,
-    account: target.account,
-    host: target.host,
-    pamHost: pam.host,
-    target: target.id,
-  });
+  let pam = null;
+  let endpoint;
+  let username;
+  if (target.connection === 'direct') {
+    endpoint = {
+      host: target.host,
+      port: target.port ?? DIRECT_DEFAULTS.port,
+      hostFingerprints: target.hostFingerprints,
+      readyTimeoutMs: target.readyTimeoutMs ?? DIRECT_DEFAULTS.readyTimeoutMs,
+      keepaliveIntervalMs: DIRECT_DEFAULTS.keepaliveIntervalMs,
+      keepaliveCountMax: DIRECT_DEFAULTS.keepaliveCountMax,
+      algorithms: target.algorithms,
+    };
+    username = target.account;
+  } else {
+    pam = cfg.pamServers[target.pam];
+    endpoint = pam;
+    username = target.username ?? renderUsername(pam.usernameTemplate, {
+      pamUser: pam.user,
+      account: target.account,
+      host: target.host,
+      pamHost: pam.host,
+      target: target.id,
+    });
+  }
   return {
     ...target,
     pamServer: pam,
+    /** Where the SSH connection goes: the PAM gateway, or the target itself (direct). */
+    endpoint,
     username,
     commandTimeoutMs: target.commandTimeoutMs ?? d.commandTimeoutMs,
     maxOutputChars: target.maxOutputChars ?? d.maxOutputChars,

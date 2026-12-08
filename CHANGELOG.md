@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Direct connections: a target with `"connection": "direct"` is logged in to directly (host, `port`, `account`) with
+  a password or private key managed by pamssh-mcp, without a PAM gateway. Password, publickey (optionally
+  passphrase-protected keys) and keyboard-interactive password prompts are supported; host keys are pinned
+  (`hostFingerprint`) or recorded on first use like PAM gateways. `pamServers` is now optional when every target is
+  direct.
+- Local credential store (`credentials.file`, `credentials.keyStore`): secrets never enter the config file or its
+  backups; the config names a random `cred_…` id. Each secret is encrypted with AES-256-GCM (id bound as AAD) under a
+  256-bit key kept in the macOS keychain (default on macOS) or a 0600 key file. Unreferenced credentials are removed
+  a day after the last config or backup stopped using them.
+- Admin UI: connection type per target with fields shown per type, "set password / set private key" dialogs (file
+  picker, passphrase), host key scan and pinning for direct targets, credential store status on the overview.
+  API: `GET/POST /admin/api/credentials`; saving a draft that refers to a missing credential is refused.
+- CLI: `pamssh-mcp credential set <target> (--password | --key <file>) | list | rm <id>`; `targets` / `test` show
+  the connection type.
+- MCP: `pam_list_targets` returns `connection` (and `port` for direct targets); audit entries of direct targets carry
+  `connection: "direct"` and `endpoint` instead of `pam`.
+
 - Tool guidance: `pam_close_session` description, server instructions and the `session` parameter now tell agents
   to keep sessions open and reuse them, and to close one only when the user asks or it is necessary (target at
   `maxSessions`, shell unusable). Idle sessions are still logged out by the server.

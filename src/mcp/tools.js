@@ -10,9 +10,10 @@ const SESSION_DESC = 'Session name (default "default"). The same name reuses the
   + 'limit blocks a session you need.';
 
 export const SERVER_INSTRUCTIONS = `\
-pamssh-mcp runs shell commands on servers reached through a PAM (privileged access management) SSH gateway.
-Authentication uses the operator's personal key in 1Password, so the first command on a target may wait for the
-operator to approve a 1Password prompt.
+pamssh-mcp runs shell commands on servers over SSH. Most targets are reached through a PAM (privileged access
+management) gateway with the operator's personal key in 1Password, so the first command on such a target may wait for
+the operator to approve a 1Password prompt. Targets with "connection": "direct" are logged in to directly with a
+password or key the operator stored locally (no prompt). The tools work the same for both.
 
 Workflow:
 1. pam_list_targets to see which targets (id, account, host, description) are available.
@@ -77,8 +78,8 @@ export function createMcpServer(manager, { logger } = {}) {
 
   server.registerTool('pam_list_targets', {
     title: 'List PAM targets',
-    description: 'List the servers (targets) configured for PAM access: id, account, host, description, tags, and '
-      + 'currently open sessions. Call this first to pick a target id for pam_exec.',
+    description: 'List the servers (targets) you can run commands on: id, account, host, connection (pam or direct), '
+      + 'description, tags, and currently open sessions. Call this first to pick a target id for pam_exec.',
     inputSchema: {
       tag: z.string().optional().describe('Only return targets carrying this tag'),
     },
@@ -94,8 +95,8 @@ export function createMcpServer(manager, { logger } = {}) {
   server.registerTool('pam_exec', {
     title: 'Run shell command on PAM target',
     description: 'Run a shell command on a PAM-managed target over a persistent SSH session (cwd and environment '
-      + 'persist between calls in the same session). Connects automatically on first use, which may require the '
-      + 'operator to approve a 1Password prompt. Returns exit code, cwd and output (stdout+stderr merged). '
+      + 'persist between calls in the same session). Connects automatically on first use, which for PAM targets may '
+      + 'require the operator to approve a 1Password prompt. Returns exit code, cwd and output (stdout+stderr merged). '
       + 'Non-interactive only: stdin is /dev/null.',
     inputSchema: {
       target: z.string().describe('Target id from pam_list_targets'),

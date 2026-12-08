@@ -5,7 +5,8 @@ import { HostKeyStore } from './hostkeys.js';
 import { AuditLog } from './audit.js';
 import { checkPolicy } from './policy.js';
 import { resolveAgentSocket } from './paths.js';
-import { connectPam } from './ssh/connection.js';
+import { connectSsh } from './ssh/connection.js';
+import { CredentialStore } from './credentials.js';
 import { ShellSession } from './ssh/shell-session.js';
 import { ExecSession } from './ssh/exec-session.js';
 import { silentLogger } from './logger.js';
@@ -19,9 +20,15 @@ export const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60_000;
 
 /** Settings that only take effect when a session (re)connects. */
 function connectionKey(t) {
-  const p = t.pamServer;
-  return JSON.stringify([t.username, t.mode, t.shell, p.host, p.port, p.identity, p.agentSocket,
-    p.hostFingerprints, p.algorithms, p.readyTimeoutMs, p.keepaliveIntervalMs, p.keepaliveCountMax]);
+  const p = t.endpoint;
+  return JSON.stringify([t.connection, t.username, t.mode, t.shell, p.host, p.port, p.identity, p.agentSocket,
+    p.hostFingerprints, p.algorithms, p.readyTimeoutMs, p.keepaliveIntervalMs, p.keepaliveCountMax,
+    t.connection === 'direct' ? t.credential : null]);
+}
+
+/** "user@host" of the SSH login, as shown in session status and logs. */
+function loginOf(t) {
+  return `${t.username}@${t.endpoint.host}`;
 }
 
 export class UserError extends Error {
@@ -89,12 +96,22 @@ class ManagedSession {
     // Always connect with the current config (it may have been edited since creation).
     const target = this.target = this.manager.target(this.target.id);
     this.state = 'connecting';
-    this.logger.info(`connecting via ${target.pamServer.host}:${target.pamServer.port} as "${target.username}"`);
+    const ep = target.endpoint;
     try {
+      let auth;
+      if (target.connection === 'direct') {
+        this.logger.info(`connecting directly to ${ep.host}:${ep.port} as "${target.username}"`);
+        auth = { credential: await this.manager.credentialFor(target) };
+      } else {
+        this.logger.info(`connecting via ${ep.host}:${ep.port} as "${target.username}"`);
+        auth = {
+          agentSocket: this.manager.agentSocketFor(target.pamServer).path,
+          keySelector: await this.manager.keySelectorFor(target.pamServer),
+        };
+      }
       const { client, hostKey } = await this.manager.connect({
         target,
-        agentSocket: this.manager.agentSocketFor(target.pamServer).path,
-        keySelector: await this.manager.keySelectorFor(target.pamServer),
+        ...auth,
         hostKeys: this.manager.hostKeys,
         logger: this.logger,
       });
@@ -119,7 +136,7 @@ class ManagedSession {
       this.state = 'ready';
       this.connectedWith = {
         key: connectionKey(target),
-        login: `${target.username}@${target.pamServer.host}`,
+        login: loginOf(target),
       };
       this.connectedAt = new Date();
       this.everConnected = true;
@@ -176,7 +193,8 @@ class ManagedSession {
       state: this.state,
       login: this.alive && this.connectedWith
         ? this.connectedWith.login
-        : `${this.target.username}@${this.target.pamServer.host}`,
+        : loginOf(this.target),
+      connection: this.target.connection,
       stale: this.stale,
       origin: this.origin,
       /** Holds a PAM login and counts toward maxSessions. */
@@ -200,7 +218,7 @@ class ManagedSession {
  */
 export class SessionManager {
   constructor(config, {
-    logger = silentLogger, audit, hostKeys, connect = connectPam, keySelectorBuilder = buildKeySelector,
+    logger = silentLogger, audit, hostKeys, credentials, connect = connectSsh, keySelectorBuilder = buildKeySelector,
     deadSessionTtlMs = DEAD_SESSION_TTL_MS,
   } = {}) {
     this.deadSessionTtlMs = deadSessionTtlMs;
@@ -212,8 +230,10 @@ export class SessionManager {
     this.hostKeys = hostKeys ?? new HostKeyStore(config.hostKeys.file, {
       trustOnFirstUse: config.hostKeys.trustOnFirstUse, logger,
     });
+    this.credentials = credentials ?? CredentialStore.fromConfig(config.credentials, { logger });
     this._ownAudit = !audit;
     this._ownHostKeys = !hostKeys;
+    this._ownCredentials = !credentials;
     this.connect = connect;
     this.keySelectorBuilder = keySelectorBuilder;
     this.sessions = new Map();
@@ -242,6 +262,9 @@ export class SessionManager {
         trustOnFirstUse: config.hostKeys.trustOnFirstUse, logger: this.logger,
       });
     }
+    if (this._ownCredentials && JSON.stringify(old.credentials) !== JSON.stringify(config.credentials)) {
+      this.credentials = CredentialStore.fromConfig(config.credentials, { logger: this.logger });
+    }
     const closed = [];
     const stale = [];
     for (const s of [...this.sessions.values()]) {
@@ -260,6 +283,16 @@ export class SessionManager {
 
   agentSocketFor(pam) {
     return resolveAgentSocket(pam.agentSocket ?? this.config.agentSocket);
+  }
+
+  /** Decrypted password / private key of a direct target. */
+  async credentialFor(target) {
+    const cred = await this.credentials.get(target.credential);
+    if (!cred) {
+      throw new UserError(`the login credential of target "${target.id}" (${target.credential}) is not in `
+        + `${this.credentials.file}; set the password or private key again (admin UI, or \`pamssh-mcp credential set ${target.id}\`)`);
+    }
+    return cred;
   }
 
   keySelectorFor(pam) {
@@ -289,7 +322,8 @@ export class SessionManager {
         description: t.description,
         account: t.account,
         host: t.host,
-        pam: t.pam,
+        connection: t.connection,
+        ...(t.connection === 'direct' ? { port: t.endpoint.port } : { pam: t.pam }),
         mode: t.mode,
         tags: t.tags,
         sessions: [...this.sessions.values()]
@@ -358,8 +392,10 @@ export class SessionManager {
   async exec(targetId, command, { session = 'default', timeoutMs, actor, onOutput } = {}) {
     const target = this.target(targetId);
     const id = randomUUID();
+    const endpoint = `${target.endpoint.host}:${target.endpoint.port}`;
     const base = {
-      id, actor, target: target.id, session, login: target.username, pam: `${target.pamServer.host}:${target.pamServer.port}`,
+      id, actor, target: target.id, session, login: target.username,
+      ...(target.connection === 'direct' ? { connection: 'direct', endpoint } : { pam: endpoint }),
     };
     const verdict = checkPolicy(command, target.policies);
     if (!verdict.allowed) {

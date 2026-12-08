@@ -6,13 +6,15 @@
  * Field properties:
  *   key, label, type, help        required
  *   type: string | int | number | bool | enum | list | regexList | tags |
- *         secret | json | group | pamRef | stringOrList
+ *         secret | json | group | pamRef | stringOrList | credential
  *   default / defaultText         value used when the field is left empty
  *   inherit                       config path a target field falls back to
  *   example, placeholder, unit ('ms' | 'min'), min, max, options (enum)
  *   required, restart (needs server restart), env (overriding env var),
  *   warn (always-visible caution), advanced (collapsed by default),
- *   fields (group children), picker ('agentKey')
+ *   fields (group children), picker ('agentKey'),
+ *   when: [siblingKey, value]     only shown (and only used) when the sibling field has this value
+ *   structural                    changing it re-renders the form (fields depending on it via `when`)
  * Help text may use `backticks` for inline code.
  */
 
@@ -120,11 +122,28 @@ export const AUDIT_FIELDS = [
 export const HOSTKEY_FIELDS = [
   {
     key: 'file', label: '主机指纹库路径', type: 'string', defaultText: '~/.config/pamssh-mcp/known_hosts.json',
-    help: '首次连接时记录的 PAM 网关主机指纹存放位置（JSON 格式，与 ~/.ssh/known_hosts 无关）。',
+    help: '首次连接时记录的主机指纹（PAM 网关和直连目标）存放位置（JSON 格式，与 ~/.ssh/known_hosts 无关）。',
   },
   {
     key: 'trustOnFirstUse', label: '首次连接时信任', type: 'bool', default: true,
-    help: '没有在 PAM 服务器上固定指纹时：开启则首次连接自动记录网关指纹，以后指纹变化即拒绝（与 ssh 的 StrictHostKeyChecking=accept-new 相同）；关闭则必须先固定指纹才能连接。',
+    help: '没有固定指纹时（PAM 服务器或直连目标上的“固定主机指纹”）：开启则首次连接自动记录主机指纹，以后指纹变化即拒绝（与 ssh 的 StrictHostKeyChecking=accept-new 相同）；关闭则必须先固定指纹才能连接。',
+  },
+];
+
+export const CREDENTIAL_STORE_FIELDS = [
+  {
+    key: 'file', label: '凭据库路径', type: 'string', defaultText: '~/.config/pamssh-mcp/credentials.json',
+    help: '直连目标的密码和私钥加密后保存在这个文件里（权限 0600）。文件中只有密文和指纹、类型、创建时间等非敏感信息；配置文件里只保存随机的凭据 ID。',
+  },
+  {
+    key: 'keyStore', label: '加密密钥存放位置', type: 'enum', default: 'auto',
+    options: [
+      { value: 'auto', label: 'auto（macOS 用钥匙串，其他系统用密钥文件）' },
+      { value: 'keychain', label: 'keychain：macOS 钥匙串' },
+      { value: 'file', label: 'file：凭据库旁的 .key 文件（0600）' },
+    ],
+    help: '凭据用 AES-256-GCM 加密，256 位主密钥存放在：macOS 登录钥匙串（服务名 `pamssh-mcp`，推荐），或凭据库旁边权限 0600 的 `.key` 文件。钥匙串让凭据库文件即使被复制、备份或同步走也无法解密。',
+    warn: '已经保存过凭据后修改此项或凭据库路径，原有凭据将无法解密，需要重新设置各直连目标的密码 / 私钥。',
   },
 ];
 
@@ -151,7 +170,8 @@ export const GLOBAL_SECTIONS = [
   { id: 'defaults', path: ['defaults'], title: '默认值', help: '所有目标共用的默认值，目标上可以单独覆盖。保存后对下一条命令生效。', fields: DEFAULTS_FIELDS },
   { id: 'policy', path: ['policy'], title: '全局命令策略', help: '作用于所有目标，先于目标自己的策略检查。', fields: POLICY_FIELDS },
   { id: 'audit', path: ['audit'], title: '审计日志', help: '本地命令审计。', fields: AUDIT_FIELDS },
-  { id: 'hostKeys', path: ['hostKeys'], title: '主机指纹校验', help: '防中间人：校验 PAM 网关的 SSH 主机密钥。', fields: HOSTKEY_FIELDS },
+  { id: 'hostKeys', path: ['hostKeys'], title: '主机指纹校验', help: '防中间人：校验 PAM 网关和直连目标的 SSH 主机密钥。', fields: HOSTKEY_FIELDS },
+  { id: 'credentials', path: ['credentials'], title: '直连凭据存储', help: '直连目标的密码 / 私钥在本机的加密存储。凭据本身在“目标”页设置。', fields: CREDENTIAL_STORE_FIELDS },
   { id: 'misc', path: [], title: 'SSH Agent 与日志', help: '', fields: MISC_FIELDS },
 ];
 
@@ -252,18 +272,39 @@ export const SHELL_FIELDS = [
 
 export const TARGET_FIELDS = [
   {
-    key: 'pam', label: 'PAM 服务器', type: 'pamRef',
+    key: 'connection', label: '连接方式', type: 'enum', default: 'pam', structural: true,
+    options: [
+      { value: 'pam', label: 'pam：通过 PAM 网关登录（1Password 密钥）' },
+      { value: 'direct', label: 'direct：直连，使用托管的密码 / 私钥' },
+    ],
+    help: '`pam`：经 PAM 网关（堡垒机）登录，用 1Password 里的个人密钥认证，目标账号的凭据由 PAM 保管，会话有 PAM 录像。`direct`：本服务直接 SSH 到目标的地址和端口，用你在这里填写的账号和密码 / 私钥登录；凭据加密保存在本机，没有 PAM 审计和录像。',
+  },
+  {
+    key: 'pam', label: 'PAM 服务器', type: 'pamRef', when: ['connection', 'pam'],
     help: '通过哪个 PAM 网关登录。只配置了一个 PAM 服务器时可以留空。',
   },
   {
     key: 'host', label: '目标主机', type: 'string', required: true,
-    help: '目标资产在 PAM 中的主机名 / IP / 资产名，对应登录串模板中的 `{host}`。',
+    help: 'PAM 连接：目标资产在 PAM 中的主机名 / IP / 资产名，对应登录串模板中的 `{host}`。直连：目标的 SSH 地址（域名或 IP）。',
     example: '10.0.0.11',
   },
   {
+    key: 'port', label: 'SSH 端口', type: 'int', default: 22, min: 1, max: 65535, when: ['connection', 'direct'],
+    help: '直连目标的 SSH 端口。',
+  },
+  {
     key: 'account', label: '目标账号', type: 'string', required: true,
-    help: 'PAM 授权你使用的目标账号（由 PAM 代为登录），对应 `{account}`。建议给 agent 用权限最小的账号。',
+    help: 'PAM 连接：PAM 授权你使用的目标账号（由 PAM 代为登录），对应 `{account}`。直连：SSH 登录用户名。建议给 agent 用权限最小的账号。',
     example: 'deploy',
+  },
+  {
+    key: 'credential', label: '登录凭据', type: 'credential', when: ['connection', 'direct'],
+    help: '直连时用来登录的密码或私钥。点“设置密码”或“设置私钥”录入：内容立即加密保存到本机凭据库（见“全局设置 → 直连凭据存储”），配置文件里只记录随机的凭据 ID，录入后无法再查看原文，只能替换。更换凭据后点“保存并应用”生效；旧凭据在不再被配置和配置备份引用一天后自动删除。命令行：`pamssh-mcp credential set <目标> --password`。',
+  },
+  {
+    key: 'hostFingerprint', label: '固定主机指纹', type: 'stringOrList', when: ['connection', 'direct'],
+    help: '固定直连目标的 SSH 主机指纹（`SHA256:...`，每行一个）。固定后只接受这些指纹，比“首次连接时信任”更安全。可以在下方“主机指纹”卡片读取当前指纹。',
+    example: 'SHA256:Xk3bq9Zr0tH5yNw2LcVd8sFfP1aMeU4oGiJ7nQ6vR2A',
   },
   {
     key: 'description', label: '描述', type: 'string', default: '',
@@ -281,7 +322,7 @@ export const TARGET_FIELDS = [
       { value: 'shell', label: 'shell：持久交互 shell（推荐）' },
       { value: 'exec', label: 'exec：每条命令一个 exec 通道' },
     ],
-    help: '`shell`：一个长期保持的伪终端 shell，cd / export 在调用之间保留，stdout 和 stderr 合并，几乎所有 PAM 网关都支持。`exec`：每条命令单独执行，不保留状态，stderr 单独返回，需要网关支持 exec 请求（很多 PAM 不支持）。',
+    help: '`shell`：一个长期保持的伪终端 shell，cd / export 在调用之间保留，stdout 和 stderr 合并，几乎所有 PAM 网关都支持。`exec`：每条命令单独执行，不保留状态，stderr 单独返回，需要网关支持 exec 请求（很多 PAM 不支持；直连普通 sshd 一般都支持）。',
   },
   {
     key: 'commandTimeoutMs', label: '命令超时', type: 'int', min: 1, unit: 'ms', inherit: 'defaults.commandTimeoutMs',
@@ -310,9 +351,18 @@ export const TARGET_FIELDS = [
     fields: SHELL_FIELDS,
   },
   {
-    key: 'username', label: '完整登录串（覆盖模板）', type: 'string', advanced: true,
+    key: 'username', label: '完整登录串（覆盖模板）', type: 'string', advanced: true, when: ['connection', 'pam'],
     help: '直接指定发给网关的 SSH 用户名，忽略 PAM 服务器的登录串模板。只在个别目标格式特殊时使用。',
     example: 'alice@deploy@10.0.0.11',
+  },
+  {
+    key: 'readyTimeoutMs', label: '登录超时', type: 'int', default: 30000, min: 1, unit: 'ms', advanced: true, when: ['connection', 'direct'],
+    help: '直连时 TCP 连接、握手、认证全过程的最长时间（毫秒）。',
+  },
+  {
+    key: 'algorithms', label: 'SSH 算法', type: 'json', advanced: true, when: ['connection', 'direct'],
+    help: '直连时传给 ssh2 的 `algorithms` 选项（JSON 对象），用于兼容只支持旧算法的服务器。一般留空。',
+    example: '{ "serverHostKey": ["ssh-rsa"] }',
   },
 ];
 

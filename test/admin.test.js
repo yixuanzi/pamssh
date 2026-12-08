@@ -73,7 +73,7 @@ test('every config field has help metadata (and nothing stale)', () => {
   for (const k of Object.keys(top)) assert.ok(covered.includes(k), `top-level "${k}" is not shown in the admin UI`);
   checkCoverage(top.pamServers, PAM_FIELDS, 'pamServers.*');
   checkCoverage(top.targets, TARGET_FIELDS, 'targets.*');
-  const types = new Set(['string', 'int', 'number', 'bool', 'enum', 'list', 'regexList', 'tags', 'secret', 'json', 'group', 'pamRef', 'stringOrList']);
+  const types = new Set(['string', 'int', 'number', 'bool', 'enum', 'list', 'regexList', 'tags', 'secret', 'json', 'group', 'pamRef', 'stringOrList', 'credential']);
   const all = (fs_) => fs_.flatMap((f) => (f.fields ? [f, ...all(f.fields)] : [f]));
   for (const f of all([...GLOBAL_SECTIONS.flatMap((s) => s.fields), ...PAM_FIELDS, ...TARGET_FIELDS])) {
     assert.ok(types.has(f.type), `${f.key}: unknown type ${f.type}`);

@@ -17,6 +17,7 @@ Agent ──MCP (Streamable HTTP / stdio)──► pamssh-mcp ──SSH──►
 - 超时自动 Ctrl-C 并恢复会话；断线、远端 exit、网关空闲踢出后自动重连
 - 安全默认：只监听 127.0.0.1、强制 Bearer Token、Host/Origin 校验、命令 allow/deny 护栏、本地 JSONL 审计、PAM 主机指纹 pin / TOFU
 - 内置管理页面 `/admin`：用独立的管理令牌登录，在网页上管理全部配置（每个字段都有说明、默认值、示例和实时校验），保存后不重启即生效
+- 也支持 **直连**：没有 PAM 的机器可以把目标的连接方式设为 `direct`，填写地址、账号和密码 / 私钥，由本服务托管登录；凭据加密保存在本机（macOS 上密钥放在钥匙串里），配置文件里只有凭据 ID
 
 原理、时序图和设计取舍见 [docs/design.md](docs/design.md)。
 
@@ -178,7 +179,55 @@ claude mcp add pamssh -- npx -y pamssh-mcp stdio
 | `targets.<id>.shell.settleMs` | `1500` | 登录输出静默多久后才初始化 shell（未识别到提示符时）；多跳网关登录慢时调大 |
 | `targets.<id>.shell.readyTimeoutMs` | `30000` | 等待目标 shell 就绪的总时长 |
 
+| `targets.<id>.connection` | `pam` | `pam`：经 PAM 网关登录；`direct`：直连目标，见下文“直连目标” |
+| `targets.<id>.port` / `credential` / `hostFingerprint` | `22` / — / — | 仅直连：SSH 端口、凭据 ID（由管理页面或 `credential set` 生成）、固定的主机指纹 |
+| `credentials.file` / `keyStore` | `credentials.json` / `auto` | 直连凭据库位置；加密密钥放在 `keychain`（macOS 钥匙串，macOS 上的 auto）或 `file`（0600 的 `.key` 文件，其他系统上的 auto）|
+
 完整示例见 [examples/config.example.json](examples/config.example.json)。以上每个字段在管理页面里都有更详细的说明。
+
+## 直连目标（不经过 PAM）
+
+没有接入 PAM 的机器，可以让本服务直接 SSH 登录并托管凭据：
+
+```jsonc
+"targets": {
+  "lab-01": {
+    "connection": "direct",
+    "host": "10.0.0.21",
+    "port": 22,
+    "account": "deploy",
+    "credential": "cred_…",                 // 不要手写：由管理页面或下面的命令生成
+    "hostFingerprint": "SHA256:yyyy",       // 可选：pin 目标主机指纹，否则首次连接时记录
+    "description": "测试环境，可以随意重启服务"
+  }
+}
+```
+
+设置密码或私钥（二选一）：
+
+- 管理页面：目标 → 连接方式选 `direct` → “登录凭据”里点 **设置密码** 或 **设置私钥**（可直接选择私钥文件，加密的私钥填口令）→ 保存并应用。
+- 命令行（密码不会回显，也可以从 stdin 管道输入）：
+
+```bash
+pamssh-mcp credential set lab-01 --password
+```
+
+```bash
+pamssh-mcp credential set lab-01 --key ~/.ssh/lab_ed25519
+```
+
+```bash
+pamssh-mcp credential list
+```
+
+凭据如何保存：
+
+- 密码 / 私钥不进配置文件，也不进配置备份。它们用 AES-256-GCM 加密后写入 `credentials.json`（0600），每条凭据绑定自己的 ID 作为附加认证数据，密文不能互换。
+- 256 位加密密钥在 macOS 上保存在登录钥匙串（服务名 `pamssh-mcp`），通过 `security` 的标准输入写入，不出现在进程参数里；其他系统保存在 `credentials.key`（0600）。钥匙串方式下，凭据库文件即使被复制或同步走也无法解密。
+- 录入后无法通过管理页面或 API 读回原文，只显示类型、私钥指纹和录入时间；需要更换时直接重新设置。
+- 不再被配置和配置备份引用、且录入超过一天的凭据会在保存配置时自动删除；`credential set` 更换凭据时直接删除旧的。
+
+直连时以 `account` 登录目标，支持 password、publickey 和要求输入密码的 keyboard-interactive（只回答一次“Password:”提示，不回答 OTP 等其他提示）。主机指纹校验与 PAM 网关相同（pin 或首次连接时记录）。MCP 工具对两种目标完全一样，`pam_list_targets` 会返回 `connection` 字段。
 
 ## 管理页面
 
@@ -262,6 +311,7 @@ pamssh-mcp token --admin --rotate   # 生成 / 更换管理令牌（旧配置没
 - allow/deny 正则只是防止 agent 失误的护栏，不是安全边界。真正的边界是 PAM 授权和目标账号权限，建议给 agent 用权限最小的目标账号。
 - 审计日志不记录命令输出；PAM 网关自己的录像仍是权威审计。本地审计默认只保留 30 天（`audit.retentionDays`），需要长期留存时先归档或调大天数。
 - 1Password 授权建议设为“每个新应用都需要批准”，并设置合适的记住时长。
+- 直连目标没有 PAM 授权、录像和命令审计，只有本地审计日志：只给不需要 PAM 管控的机器使用，账号权限尽量小，并尽量 pin 主机指纹。凭据加密密钥和凭据库在同一台机器、同一个用户下，能以你的身份运行程序的人同样能解密它们。
 
 ## 本地调试：mock PAM 网关
 

@@ -37,7 +37,7 @@ export function lintConfig(cfg) {
 
   const pamIds = Object.keys(cfg.pamServers);
   const used = new Set();
-  for (const t of Object.values(cfg.targets)) used.add(t.pam);
+  for (const t of Object.values(cfg.targets)) if (t.connection === 'pam') used.add(t.pam);
   for (const [id, p] of Object.entries(cfg.pamServers)) {
     const base = ['pamServers', id];
     if (!p.identity || Object.keys(p.identity).length === 0) {
@@ -49,7 +49,7 @@ export function lintConfig(cfg) {
     } else if (!p.hostFingerprints.length) {
       info([...base, 'hostFingerprint'], '未固定网关指纹，将在首次连接时记录。固定指纹更安全。');
     }
-    if (!used.has(id) && pamIds.length > 1) info(base, '没有目标使用这个 PAM 服务器。');
+    if (!used.has(id) && (pamIds.length > 1 || Object.keys(cfg.targets).length)) info(base, '没有目标使用这个 PAM 服务器。');
     if (p.readyTimeoutMs < 20000) info([...base, 'readyTimeoutMs'], '登录超时较短：需要在 1Password 里手动批准时可能来不及。');
   }
 
@@ -57,9 +57,27 @@ export function lintConfig(cfg) {
   for (const [id, t] of Object.entries(cfg.targets)) {
     const base = ['targets', id];
     const rt = resolveTarget(cfg, id);
-    const dupKey = `${t.pam}|${t.host}|${t.account}`;
-    if (seen.has(dupKey)) info(base, `与目标 "${seen.get(dupKey)}" 的网关、主机、账号完全相同。`);
+    const direct = t.connection === 'direct';
+    const dupKey = direct ? `direct|${t.host}|${rt.endpoint.port}|${t.account}` : `${t.pam}|${t.host}|${t.account}`;
+    if (seen.has(dupKey)) info(base, `与目标 "${seen.get(dupKey)}" 的${direct ? '地址、端口' : '网关、主机'}、账号完全相同。`);
     else seen.set(dupKey, id);
+    if (direct) {
+      if (!rt.endpoint.hostFingerprints.length && !cfg.hostKeys.trustOnFirstUse) {
+        warn([...base, 'hostFingerprint'], '既没有固定主机指纹，又关闭了“首次连接时信任”：连接会被拒绝。');
+      } else if (!rt.endpoint.hostFingerprints.length) {
+        info([...base, 'hostFingerprint'], '未固定主机指纹，将在首次连接时记录。固定指纹更安全。');
+      }
+      if (t.pam !== undefined) info([...base, 'pam'], '直连不经过 PAM 服务器，此设置被忽略。');
+      if (t.username !== undefined) info([...base, 'username'], '直连以“目标账号”登录，完整登录串设置被忽略。');
+      if (['root', 'administrator'].includes(t.account.toLowerCase())) {
+        info([...base, 'account'], `直连使用 ${t.account} 账号：agent 将拥有完全权限，且没有 PAM 录像审计，建议改用权限最小的账号。`);
+      }
+    } else {
+      for (const k of ['port', 'credential', 'readyTimeoutMs', 'algorithms']) {
+        if (t[k] !== undefined) info([...base, k], '只用于直连，PAM 连接时被忽略。');
+      }
+      if (t.hostFingerprints.length) info([...base, 'hostFingerprint'], '只用于直连，PAM 连接时被忽略（网关指纹在 PAM 服务器上固定）。');
+    }
     if (t.mode === 'exec') info([...base, 'mode'], 'exec 模式需要网关支持 exec 请求；很多 PAM 网关只允许交互 shell，失败时改回 shell。');
     if (!t.description) info([...base, 'description'], '建议填写描述：agent 会根据描述选择目标。');
     if (rt.idleTimeoutMinutes === 0) warn([...base, 'idleTimeoutMinutes'], '空闲超时为 0：此目标的特权登录不会自动释放。');
@@ -85,9 +103,10 @@ export function previewTargets(cfg) {
     const t = resolveTarget(cfg, id);
     return {
       id,
-      pam: t.pam,
+      connection: t.connection,
+      pam: t.connection === 'pam' ? t.pam : null,
       username: t.username,
-      ssh: `ssh ${t.username}@${t.pamServer.host}${t.pamServer.port !== 22 ? ` -p ${t.pamServer.port}` : ''}`,
+      ssh: `ssh ${t.username}@${t.endpoint.host}${t.endpoint.port !== 22 ? ` -p ${t.endpoint.port}` : ''}`,
       mode: t.mode,
     };
   });

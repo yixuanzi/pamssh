@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { ENV_OVERRIDES, resolveTarget } from '../config.js';
 import { ConfigConflictError, ConfigValidationError } from '../config-store.js';
 import { listAgentIdentities } from '../agent.js';
+import { CredentialError, referencedCredentials } from '../credentials.js';
 import { checkPolicy } from '../policy.js';
 import { UserError } from '../session-manager.js';
 import { scanHostKey } from '../ssh/scan.js';
@@ -155,10 +156,42 @@ export function createAdmin({ store, manager, logger, running, mcpSessions, star
       .map(([name, p]) => ({ name, path: p.split('.') }));
   }
 
+  /** Direct targets whose credential id is not in the credential store (the schema cannot see the store). */
+  function credentialIssues(cfg) {
+    const issues = [];
+    for (const [id, t] of Object.entries(cfg.targets)) {
+      if (t.connection !== 'direct' || !t.credential) continue;
+      let ok = false;
+      try { ok = manager.credentials.has(t.credential); } catch { ok = false; }
+      if (!ok) {
+        issues.push({ path: ['targets', id, 'credential'], message: `凭据 ${t.credential} 不在本机凭据库中（可能已被清理或来自另一台机器），请重新设置密码或私钥` });
+      }
+    }
+    return issues;
+  }
+
+  /** Remove stored credentials that neither the config nor a backup refers to (older than a day). */
+  function pruneCredentials() {
+    try {
+      const keep = referencedCredentials(store.readRaw().raw);
+      for (const b of store.listBackups()) {
+        try { for (const id of referencedCredentials(store.readBackup(b.name))) keep.add(id); } catch { /* skip unreadable */ }
+      }
+      const removed = manager.credentials.prune(keep);
+      if (removed.length) log.info(`removed ${removed.length} unused credential(s) from ${manager.credentials.file}`);
+    } catch (err) {
+      log.warn(`credential cleanup failed: ${err.message}`);
+    }
+  }
+
   function validateDraft(raw) {
     const { raw: onDisk } = store.readRaw();
     const full = unmaskSecrets(raw, onDisk);
     const r = store.validate(full);
+    if (r.ok) {
+      const extra = credentialIssues(r.config);
+      if (extra.length) Object.assign(r, { ok: false, issues: [...r.issues, ...extra] });
+    }
     return {
       ok: r.ok,
       issues: r.issues,
@@ -219,9 +252,15 @@ export function createAdmin({ store, manager, logger, running, mcpSessions, star
       if (!raw || typeof raw !== 'object') throw new HttpError(400, '缺少 raw');
       const { raw: onDisk } = store.readRaw();
       const full = unmaskSecrets(raw, onDisk);
+      const pre = store.validate(full);
+      if (pre.ok) {
+        const extra = credentialIssues(pre.config);
+        if (extra.length) throw new ConfigValidationError(extra);
+      }
       const saved = store.save(full, { baseVersion });
       const applied = apply(saved.config, ctx.session?.sid);
       log.info(`configuration saved and applied (version ${saved.version})`);
+      pruneCredentials();
       return { ok: true, version: saved.version, applied, warnings: lintConfig(saved.config) };
     },
 
@@ -242,7 +281,32 @@ export function createAdmin({ store, manager, logger, running, mcpSessions, star
       const saved = store.save(raw, { baseVersion });
       const applied = apply(saved.config, ctx.session?.sid);
       log.info(`configuration restored from backup ${name}`);
+      const missing = credentialIssues(saved.config);
       return { ok: true, version: saved.version, applied };
+    },
+
+    'GET /api/credentials': () => {
+      const usedBy = {};
+      for (const [id, t] of Object.entries(store.readRaw().raw.targets ?? {})) {
+        if (typeof t?.credential === 'string') (usedBy[t.credential] ??= []).push(id);
+      }
+      return {
+        store: manager.credentials.describe(),
+        credentials: manager.credentials.list().map((c) => ({ ...c, usedBy: usedBy[c.id] ?? [] })),
+      };
+    },
+
+    /** Encrypt and store a password / private key; the draft then refers to it by the returned id. */
+    'POST /api/credentials': async (req) => {
+      const { type, password, privateKey, passphrase } = await readJson(req);
+      try {
+        const meta = await manager.credentials.create({ type, password, privateKey, passphrase });
+        log.info(`admin stored a new ${meta.type} credential ${meta.id}`);
+        return { ok: true, credential: { ...meta, usedBy: [] } };
+      } catch (err) {
+        if (err instanceof CredentialError) throw new HttpError(err.status, err.message);
+        throw err;
+      }
     },
 
     'POST /api/secret/reveal': async (req) => {
@@ -279,9 +343,15 @@ export function createAdmin({ store, manager, logger, running, mcpSessions, star
         restartRequired: restartRequired(),
         logLevel: logger.level,
         agent,
+        credentials: (() => {
+          try { return { ...manager.credentials.describe(), count: manager.credentials.list().length, error: null }; } catch (err) {
+            return { ...manager.credentials.describe(), count: 0, error: err.message };
+          }
+        })(),
         counts: {
           pamServers: Object.keys(cfg.pamServers).length,
           targets: Object.keys(cfg.targets).length,
+          directTargets: Object.values(cfg.targets).filter((t) => t.connection === 'direct').length,
           sessions: sessions.length,
           activeSessions: sessions.filter((s) => s.state === 'ready').length,
           staleSessions: sessions.filter((s) => s.stale).length,
@@ -390,9 +460,14 @@ export function createAdmin({ store, manager, logger, running, mcpSessions, star
       const cfg = getConfig();
       let known = {};
       try { known = JSON.parse(fs.readFileSync(cfg.hostKeys.file, 'utf8')); } catch { /* none yet */ }
-      const pinned = Object.values(cfg.pamServers).map((p) => ({
-        pam: p.id, hostId: `${p.host}:${p.port}`, fingerprints: p.hostFingerprints,
-      }));
+      const pinned = [
+        ...Object.values(cfg.pamServers).map((p) => ({
+          kind: 'pam', pam: p.id, hostId: `${p.host}:${p.port}`, fingerprints: p.hostFingerprints,
+        })),
+        ...Object.keys(cfg.targets).map((id) => resolveTarget(cfg, id)).filter((t) => t.connection === 'direct').map((t) => ({
+          kind: 'direct', target: t.id, hostId: `${t.endpoint.host}:${t.endpoint.port}`, fingerprints: t.endpoint.hostFingerprints,
+        })),
+      ];
       return { file: cfg.hostKeys.file, trustOnFirstUse: cfg.hostKeys.trustOnFirstUse, known, pinned };
     },
 

@@ -154,6 +154,9 @@ const S = {
   restartNotice: [],
   timers: [],
   revealed: {},
+  /** Credential metadata by id (never the secrets themselves). */
+  creds: {},
+  credStore: null,
 };
 const TABS = [
   ['overview', '概览'],
@@ -295,8 +298,18 @@ async function boot() {
   await start();
 }
 
+async function loadCreds() {
+  try {
+    const r = await api('GET', '/credentials');
+    S.creds = Object.fromEntries(r.credentials.map((c) => [c.id, c]));
+    S.credStore = r.store;
+  } catch (e) {
+    if (e.message !== '未登录') toast(`读取凭据库失败：${e.message}`, 'error', 8000);
+  }
+}
+
 async function start() {
-  const [meta, cfg] = await Promise.all([api('GET', '/meta'), api('GET', '/config')]);
+  const [meta, cfg] = await Promise.all([api('GET', '/meta'), api('GET', '/config'), loadCreds()]);
   S.meta = meta;
   if (!S.draft || !dirty()) {
     S.saved = cfg.raw;
@@ -558,6 +571,7 @@ async function save() {
     S.version = cfg.version;
     S.revealed = {};
     S.restartNotice = r.applied.restartRequired;
+    await loadCreds();
     await validateNow();
     render();
     toast('已保存并应用。新配置对下一条命令生效。', 'ok');
@@ -641,9 +655,18 @@ function fmtVal(v, f) {
   return String(v);
 }
 
+/** Whether a field applies, given the sibling it depends on (`when: [key, value]`). */
+function fieldVisible(f, fields, base) {
+  if (!f.when) return true;
+  const [key, want] = f.when;
+  const v = getIn(S.draft, [...base, key]) ?? fields.find((x) => x.key === key)?.default;
+  return v === want;
+}
+
 function renderFields(fields, base, ctx = {}) {
-  const normal = fields.filter((f) => !f.advanced);
-  const adv = fields.filter((f) => f.advanced);
+  const shown = fields.filter((f) => fieldVisible(f, fields, base));
+  const normal = shown.filter((f) => !f.advanced);
+  const adv = shown.filter((f) => f.advanced);
   const out = normal.map((f) => renderField(f, base, ctx));
   if (adv.length) {
     const anySet = adv.some((f) => getIn(S.draft, [...base, f.key]) !== undefined);
@@ -737,7 +760,7 @@ function renderControl(f, path, value, hints, ctx) {
         h('option', { value: 'true', text: '是', selected: value === true }),
         h('option', { value: 'false', text: '否', selected: value === false }));
     case 'enum':
-      return h('select', { id, onchange: (e) => set(e.target.value === '' ? undefined : e.target.value) },
+      return h('select', { id, onchange: (e) => set(e.target.value === '' ? undefined : e.target.value, f.structural) },
         h('option', { value: '', text: `默认（${f.options.find((o) => o.value === f.default)?.label ?? f.default ?? '无'}）`, selected: value === undefined }),
         f.options.map((o) => h('option', { value: o.value, text: o.label, selected: value === o.value })));
     case 'pamRef': {
@@ -784,6 +807,8 @@ function renderControl(f, path, value, hints, ctx) {
     }
     case 'secret':
       return renderSecret(f, path, value);
+    case 'credential':
+      return renderCredential(f, path);
     default:
       return h('div', { class: 'msg error', text: `未知字段类型 ${f.type}` });
   }
@@ -861,6 +886,97 @@ function renderSecret(f, path, value) {
   return box;
 }
 
+function credLabel(c) {
+  if (!c) return '';
+  if (c.type === 'password') return '密码';
+  return `私钥 ${c.keyType ?? ''} ${c.fingerprint ?? ''}${c.encrypted ? '（带口令）' : ''}`;
+}
+
+/** Login credential of a direct target: set / replace it, never shows the secret. */
+function renderCredential(f, path) {
+  const box = h('div', {});
+  const draw = () => {
+    const id = getIn(S.draft, path);
+    const savedId = getIn(S.saved, path);
+    const c = id ? S.creds[id] : null;
+    const state = !id ? h('span', { class: 'badge err', text: '未设置' })
+      : !c ? h('span', { class: 'badge err', text: '凭据库中不存在' })
+        : id !== savedId ? h('span', { class: 'badge restart', text: savedId ? '已更换（未保存）' : '新设置（未保存）' })
+          : h('span', { class: 'badge ok', text: '已设置' });
+    const row = h('div', { class: 'btn-row' }, state,
+      h('button', { class: 'btn small', type: 'button', text: id ? '更换为密码' : '设置密码', onclick: () => setPassword(path, draw) }),
+      h('button', { class: 'btn small', type: 'button', text: id ? '更换为私钥' : '设置私钥', onclick: () => setPrivateKey(path, draw) }));
+    if (savedId !== undefined && id !== savedId) {
+      row.append(h('button', { class: 'btn small ghost', type: 'button', text: '撤销更换', onclick: () => { setIn(S.draft, path, savedId); changed(); draw(); } }));
+    }
+    const info = c ? h('dl', { class: 'kv', style: 'margin-top:8px' },
+      h('dt', { text: '类型' }), h('dd', { text: credLabel(c) }),
+      h('dt', { text: '凭据 ID' }), h('dd', { class: 'mono', text: c.id }),
+      h('dt', { text: '录入时间' }), h('dd', { text: fmtTime(c.createdAt) }),
+      c.usedBy?.length > 1 ? [h('dt', { text: '共用的目标' }), h('dd', { text: c.usedBy.join('、') })] : null) : null;
+    const where = S.credStore ? h('div', { class: 'hints' }, h('span', {}, '加密保存在 ', h('code', { text: S.credStore.file }), '，密钥位于 ', S.credStore.keyLocation)) : null;
+    put(box, row, info, where);
+  };
+  draw();
+  return box;
+}
+
+async function storeCredential(body, path, redraw) {
+  const r = await api('POST', '/credentials', body);
+  S.creds[r.credential.id] = r.credential;
+  setIn(S.draft, path, r.credential.id);
+  changed();
+  redraw();
+  toast('凭据已加密保存到本机，点“保存并应用”后目标开始使用它', 'ok', 6000);
+}
+
+function setPassword(path, redraw) {
+  const p1 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '密码' });
+  const p2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '再输入一次', style: 'margin-top:8px' });
+  const t = getIn(S.draft, path.slice(0, -1)) || {};
+  modal({
+    title: `设置登录密码：${t.account ?? '⟨账号⟩'}@${t.host ?? '⟨主机⟩'}`,
+    body: h('div', {}, p1, p2, h('div', { class: 'help' }, rich('密码只发送给本服务，立即用本机密钥加密保存，之后无法再查看。服务器使用 password 或 keyboard-interactive（密码提示）认证时都会用到它。'))),
+    actions: [{ label: '取消', value: false }, {
+      label: '加密保存', kind: 'primary', value: true,
+      onClick: async () => {
+        if (!p1.value) { toast('密码不能为空', 'error'); return false; }
+        if (p1.value !== p2.value) { toast('两次输入的密码不一致', 'error'); return false; }
+        try { await storeCredential({ type: 'password', password: p1.value }, path, redraw); } catch (e) { toast(e.message, 'error', 8000); return false; }
+        return true;
+      },
+    }],
+  });
+}
+
+function setPrivateKey(path, redraw) {
+  const ta = h('textarea', { rows: 8, spellcheck: 'false', class: 'mono', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----' });
+  const file = h('input', {
+    type: 'file',
+    onchange: async (e) => {
+      const fl = e.target.files?.[0];
+      if (!fl) return;
+      if (fl.size > 64 * 1024) { toast('文件过大，不像是私钥', 'error'); return; }
+      ta.value = await fl.text();
+    },
+  });
+  const pass = h('input', { type: 'password', autocomplete: 'off', placeholder: '私钥口令（没有则留空）', style: 'margin-top:8px' });
+  modal({
+    title: '设置登录私钥',
+    wide: true,
+    body: h('div', {}, h('div', { class: 'inline-row', style: 'margin-bottom:8px' }, h('span', { text: '从文件读取：' }), file), ta, pass,
+      h('div', { class: 'help' }, rich('支持 OpenSSH / PEM（RSA、ECDSA、Ed25519）格式。私钥只在本机读取并发送给本服务，立即加密保存，之后无法再查看，只显示公钥指纹。对应公钥需要已加入目标账号的 `~/.ssh/authorized_keys`。'))),
+    actions: [{ label: '取消', value: false }, {
+      label: '加密保存', kind: 'primary', value: true,
+      onClick: async () => {
+        if (!ta.value.trim()) { toast('请粘贴私钥或选择文件', 'error'); return false; }
+        try { await storeCredential({ type: 'privateKey', privateKey: ta.value, passphrase: pass.value || undefined }, path, redraw); } catch (e) { toast(e.message, 'error', 8000); return false; }
+        return true;
+      },
+    }],
+  });
+}
+
 async function pickAgentKey(path, ctx) {
   const pamPath = path.slice(0, 2);
   const socket = getIn(S.draft, [...pamPath, 'agentSocket']) || '';
@@ -896,6 +1012,10 @@ function renderUsername(template, vars) {
 const PAM_DEFAULT_TEMPLATE = () => S.meta.fields.pamFields.find((f) => f.key === 'usernameTemplate').default;
 function loginOf(targetId, t = S.draft.targets?.[targetId]) {
   if (!t) return null;
+  if (t.connection === 'direct') {
+    const port = t.port ?? 22;
+    return { direct: true, username: t.account, ssh: `ssh ${t.account ?? '⟨账号⟩'}@${t.host ?? '⟨主机⟩'}${port !== 22 ? ` -p ${port}` : ''}` };
+  }
   const pamIds = Object.keys(S.draft.pamServers || {});
   const pamId = t.pam ?? (pamIds.length === 1 ? pamIds[0] : undefined);
   const pam = pamId ? S.draft.pamServers[pamId] : undefined;
@@ -938,7 +1058,7 @@ function overview() {
       st.restartRequired.length ? h('div', { class: 'banner warn' }, `配置中的 ${st.restartRequired.map((r) => `${r.path.join('.')}（运行中：${r.running} → 配置：${r.configured}）`).join('、')} 需要重启服务才能生效。`) : null,
       st.envOverrides.length ? h('div', { class: 'banner info' }, `以下配置由环境变量覆盖：${st.envOverrides.map((o) => `${o.name} → ${o.path.join('.')}`).join('、')}`) : null,
       h('div', { class: 'grid', style: 'margin-bottom:16px' },
-        statCard('目标', c.targets, `PAM 服务器 ${c.pamServers} 个`, () => go('targets')),
+        statCard('目标', c.targets, `直连 ${c.directTargets} 个 · PAM 服务器 ${c.pamServers} 个`, () => go('targets')),
         statCard('SSH 会话', `${c.activeSessions} / ${c.sessions}`, c.staleSessions ? `${c.staleSessions} 个使用旧配置` : '活动 / 全部', () => go('sessions')),
         statCard('MCP 客户端', c.mcpClients, `管理会话 ${c.adminSessions} 个`),
         statCard('运行时长', uptime(st.uptimeSec), `pid ${st.pid} · Node ${st.node}`)),
@@ -948,7 +1068,11 @@ function overview() {
         h('dt', { text: '配置版本' }), h('dd', { class: 'mono', text: st.configVersion }),
         h('dt', { text: '日志级别' }), h('dd', { text: st.logLevel }),
         h('dt', { text: 'SSH Agent' }), h('dd', {}, agentStat, h('div', { class: 'mono', style: 'color:var(--muted)', text: `${st.agent.path}（${st.agent.source}）` }),
-          st.agent.error ? h('div', { class: 'msg error', text: st.agent.error }) : null))),
+          st.agent.error ? h('div', { class: 'msg error', text: st.agent.error }) : null),
+        h('dt', { text: '直连凭据库' }), h('dd', {}, `${st.credentials.count} 条凭据`,
+          h('div', { class: 'mono', style: 'color:var(--muted)', text: st.credentials.file }),
+          h('div', { style: 'color:var(--muted)', text: `加密密钥：${st.credentials.keyLocation}` }),
+          st.credentials.error ? h('div', { class: 'msg error', text: st.credentials.error }) : null))),
       card('接入 agent', h('div', {},
         h('div', { class: 'preview', text: cmd }),
         h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { class: 'btn small', type: 'button', text: '复制命令', onclick: () => copy(cmd) }))),
@@ -985,7 +1109,9 @@ function targets() {
       class: `item ${S.sel.target === id ? 'active' : ''}`, type: 'button', onclick: () => { S.sel.target = id; render(); },
     },
     h('div', { class: 'id' }, h('span', { class: 'dot ok', 'data-dot': pathKey(['targets', id]) }), id),
-    h('div', { class: 'sub', text: `${ts[id].account ?? '?'}@${ts[id].host ?? '?'}${ts[id].pam ? ` · ${ts[id].pam}` : ''}` }),
+    h('div', { class: 'sub', text: ts[id].connection === 'direct'
+      ? `${ts[id].account ?? '?'}@${ts[id].host ?? '?'}${ts[id].port && ts[id].port !== 22 ? `:${ts[id].port}` : ''} · 直连`
+      : `${ts[id].account ?? '?'}@${ts[id].host ?? '?'}${ts[id].pam ? ` · ${ts[id].pam}` : ''}` }),
     (ts[id].tags || []).length ? h('div', { class: 'chips' }, ts[id].tags.map((t) => h('span', { class: 'chip', text: t }))) : null))
       : [h('div', { class: 'empty', text: ids.length ? '没有匹配的目标' : '还没有目标' })]));
     refreshListDots();
@@ -996,14 +1122,14 @@ function targets() {
   const left = h('div', { class: 'list-pane' }, card(`目标（${ids.length}）`, h('div', {}, h('div', { style: 'padding:4px 4px 8px' }, filter), list), { actions: [addBtn] }));
   const right = h('div', {});
   if (!S.sel.target) {
-    right.append(card(null, h('div', { class: 'empty' }, '还没有目标。目标 = 通过某个 PAM 网关、以某个账号登录的某台服务器。', h('div', { style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'button', text: '新建目标', onclick: addTarget })))));
+    right.append(card(null, h('div', { class: 'empty' }, '还没有目标。目标 = 以某个账号登录的某台服务器：通过 PAM 网关登录，或用托管的密码 / 私钥直连。', h('div', { style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'button', text: '新建目标', onclick: addTarget })))));
   } else {
     const id = S.sel.target;
     const base = ['targets', id];
     const preview = h('div', { class: 'preview' });
     const upd = () => {
       const l = loginOf(id);
-      put(preview, h('div', { class: 'label', text: '等价的终端登录命令' }), l?.error ? h('span', { style: 'color:var(--danger)', text: l.error }) : (l?.ssh ?? ''));
+      put(preview, h('div', { class: 'label', text: l?.direct ? '等价的终端登录命令（直连，使用托管凭据）' : '等价的终端登录命令' }), l?.error ? h('span', { style: 'color:var(--danger)', text: l.error }) : (l?.ssh ?? ''));
     };
     upd();
     previewUpdaters.push(upd);
@@ -1015,11 +1141,15 @@ function targets() {
       ]),
       h('div', { style: 'margin-bottom:16px' }, preview),
       card('目标设置', h('div', { 'data-path': pathKey(base) }, h('div', { class: 'fissues' }), renderFields(S.meta.fields.targetFields, base))),
+      ts[id].connection === 'direct'
+        ? card('主机指纹', hostKeyScanner(() => ({ host: ts[id]?.host, port: ts[id]?.port ?? 22 }), [...base, 'hostFingerprint'], '目标地址'),
+          { help: '读取目标当前的 SSH 主机指纹（只做握手，不登录），可以一键固定到上面的“固定主机指纹”。' })
+        : null,
       policyTester(id),
       connectionTester(id),
     );
   }
-  mainEl.append(pageHead('目标', '每个目标是 agent 可以执行命令的一台服务器（通过 PAM 网关、以指定账号登录）。agent 通过 ID 选择目标。'),
+  mainEl.append(pageHead('目标', '每个目标是 agent 可以执行命令的一台服务器：通过 PAM 网关登录，或用托管的密码 / 私钥直连。agent 通过 ID 选择目标。'),
     h('div', { class: 'split' }, left, right));
 }
 
@@ -1029,7 +1159,7 @@ async function addTarget() {
   if (!id) return;
   S.draft.targets = S.draft.targets || {};
   const pamIds = Object.keys(S.draft.pamServers || {});
-  S.draft.targets[id] = pamIds.length > 1 ? { pam: pamIds[0] } : {};
+  S.draft.targets[id] = pamIds.length === 0 ? { connection: 'direct' } : pamIds.length > 1 ? { pam: pamIds[0] } : {};
   S.sel.target = id;
   S.tab = 'targets';
   changed({ structural: true });
@@ -1089,13 +1219,17 @@ function connectionTester(targetId) {
       const savedT = S.saved.targets?.[targetId];
       if (!savedT) { toast('目标还没有保存，先保存再测试', 'warn'); return; }
       const note = dirty() ? '\n\n注意：测试使用的是已保存的配置，不包含未保存的修改。' : '';
-      if (!(await confirmBox('测试连接', `将通过 PAM 网关真实登录 “${targetId}”（可能弹出 1Password 授权），执行 \`id; hostname; pwd\` 后立即退出。此操作会出现在 PAM 审计和录像中。${note}`, '开始测试'))) return;
+      const direct = savedT.connection === 'direct';
+      const what = direct
+        ? `将用保存的凭据直连登录 “${targetId}”，执行 \`id; hostname; pwd\` 后立即退出。此操作会出现在目标服务器的登录日志中。`
+        : `将通过 PAM 网关真实登录 “${targetId}”（可能弹出 1Password 授权），执行 \`id; hostname; pwd\` 后立即退出。此操作会出现在 PAM 审计和录像中。`;
+      if (!(await confirmBox('测试连接', `${what}${note}`, '开始测试'))) return;
       btn.disabled = true;
-      put(out, h('div', { class: 'msg info', text: '正在登录…如果 1Password 弹出授权请求，请批准。' }));
+      put(out, h('div', { class: 'msg info', text: direct ? '正在登录…' : '正在登录…如果 1Password 弹出授权请求，请批准。' }));
       try {
         const r = await api('POST', '/targets/test', { target: targetId });
         put(out, r.ok
-          ? h('div', {}, h('div', { class: 'msg ok', text: `登录成功（${(r.durationMs / 1000).toFixed(1)} 秒）：${r.login}，网关指纹 ${r.hostKey ?? '—'}` }),
+          ? h('div', {}, h('div', { class: 'msg ok', text: `登录成功（${(r.durationMs / 1000).toFixed(1)} 秒）：${r.login}，主机指纹 ${r.hostKey ?? '—'}` }),
             r.note ? h('div', { class: 'msg warn', text: `命令未执行：${r.note}` }) : null,
             r.output ? h('pre', { class: 'out', text: r.output }) : null)
           : h('div', { class: 'msg error', text: `失败（${(r.durationMs / 1000).toFixed(1)} 秒）：${r.error}` }));
@@ -1106,7 +1240,7 @@ function connectionTester(targetId) {
       }
     },
   });
-  return card('连接测试', h('div', {}, btn, out), { help: '使用已保存的配置真实登录一次，检查密钥、PAM 授权和登录串格式是否正确。' });
+  return card('连接测试', h('div', {}, btn, out), { help: '使用已保存的配置真实登录一次，检查凭据 / 密钥、PAM 授权和登录串格式是否正确。' });
 }
 
 // PAM servers
@@ -1152,7 +1286,7 @@ function pams() {
       card('网关设置', h('div', { 'data-path': pathKey(base) }, h('div', { class: 'fissues' }), renderFields(S.meta.fields.pamFields, base, {
         groupExtra: {},
       }))),
-      card('主机指纹', hostKeyScanner(id), { help: '读取网关当前的 SSH 主机指纹（只做握手，不登录、不签名），可以一键固定到上面的“固定网关指纹”。' }),
+      card('主机指纹', hostKeyScanner(() => ({ host: ps[id]?.host, port: ps[id]?.port ?? 22 }), [...base, 'hostFingerprint'], '网关地址'), { help: '读取网关当前的 SSH 主机指纹（只做握手，不登录、不签名），可以一键固定到上面的“固定网关指纹”。' }),
       card('登录串预览', usage),
     );
   } else {
@@ -1163,18 +1297,19 @@ function pams() {
     h('div', { class: 'split' }, left, right));
 }
 
-function hostKeyScanner(pamId) {
+/** Read a host's SSH key and offer to pin it at `pinPath` (PAM server or direct target). */
+function hostKeyScanner(addrOf, pinPath, hostLabel) {
   const out = h('div', {});
   const btn = h('button', {
     class: 'btn', type: 'button', text: '获取主机指纹',
     onclick: async () => {
-      const p = S.draft.pamServers[pamId];
-      if (!p?.host) { toast('先填写网关地址', 'warn'); return; }
+      const p = addrOf();
+      if (!p?.host) { toast(`先填写${hostLabel}`, 'warn'); return; }
       btn.disabled = true;
-      put(out, h('div', { class: 'msg info', text: `正在连接 ${p.host}:${p.port ?? 22}…` }));
+      put(out, h('div', { class: 'msg info', text: `正在连接 ${p.host}:${p.port}…` }));
       try {
-        const r = await api('POST', '/hostkeys/scan', { host: p.host, port: p.port ?? 22 });
-        const pinned = [].concat(p.hostFingerprint ?? []);
+        const r = await api('POST', '/hostkeys/scan', { host: p.host, port: p.port });
+        const pinned = [].concat(getIn(S.draft, pinPath) ?? []);
         const isPinned = pinned.map((x) => x.replace(/=+$/, '')).includes(r.fingerprint);
         const isRecorded = r.recorded.includes(r.fingerprint);
         put(out, 
@@ -1191,12 +1326,12 @@ function hostKeyScanner(pamId) {
             class: 'btn primary small', type: 'button', text: '固定为此指纹',
             onclick: () => {
               const next = [...pinned, r.fingerprint];
-              setIn(S.draft, ['pamServers', pamId, 'hostFingerprint'], next.length === 1 ? next[0] : next);
+              setIn(S.draft, pinPath, next.length === 1 ? next[0] : next);
               changed({ structural: true });
               toast('已加入草稿，保存后生效', 'ok');
             },
           })) : null,
-          h('div', { class: 'help' }, rich('请通过可信渠道（例如 PAM 管理员、在网关上执行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`）核对指纹后再固定。')));
+          h('div', { class: 'help' }, rich('请通过可信渠道（例如管理员、在服务器上执行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`）核对指纹后再固定。')));
       } catch (e) {
         put(out, h('div', { class: 'msg error', text: e.message }));
       } finally {
@@ -1373,7 +1508,7 @@ function hostkeys() {
     const known = Object.entries(r.known);
     put(body, 
       card('首次连接时记录的指纹', known.length ? h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, ['网关', '指纹', ''].map((t) => h('th', { text: t })))),
+        h('thead', {}, h('tr', {}, ['主机', '指纹', ''].map((t) => h('th', { text: t })))),
         h('tbody', {}, known.map(([hostId, fps]) => h('tr', {},
           h('td', { class: 'mono', text: hostId }),
           h('td', { class: 'mono', text: fps.join('\n') }),
@@ -1386,17 +1521,19 @@ function hostkeys() {
               load();
             },
           }))))))) : h('div', { class: 'empty', text: '还没有记录' }),
-      { help: `文件：\`${r.file}\` · 首次连接时信任：${r.trustOnFirstUse ? '开启' : '关闭'}。网关指纹变化时连接会被拒绝；确认是正常更换后，删除对应记录或在 PAM 服务器上固定新指纹。` }),
+      { help: `文件：\`${r.file}\` · 首次连接时信任：${r.trustOnFirstUse ? '开启' : '关闭'}。主机指纹变化时连接会被拒绝；确认是正常更换后，删除对应记录或在 PAM 服务器 / 直连目标上固定新指纹。` }),
       card('配置中固定的指纹', h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, ['PAM 服务器', '网关', '固定的指纹'].map((t) => h('th', { text: t })))),
+        h('thead', {}, h('tr', {}, ['PAM 服务器 / 直连目标', '主机', '固定的指纹'].map((t) => h('th', { text: t })))),
         h('tbody', {}, r.pinned.map((p) => h('tr', {},
-          h('td', {}, h('button', { class: 'linkish', type: 'button', text: p.pam, onclick: () => go('pams', p.pam) })),
+          h('td', {}, p.kind === 'direct'
+            ? h('span', {}, h('button', { class: 'linkish', type: 'button', text: p.target, onclick: () => go('targets', p.target) }), ' ', h('span', { class: 'badge', text: '直连' }))
+            : h('button', { class: 'linkish', type: 'button', text: p.pam, onclick: () => go('pams', p.pam) })),
           h('td', { class: 'mono', text: p.hostId }),
           h('td', { class: 'mono', text: p.fingerprints.length ? p.fingerprints.join('\n') : '（未固定）' })))))),
-      { help: '固定的指纹优先于首次连接记录。在 PAM 服务器页面可以读取并固定当前指纹。' }),
+      { help: '固定的指纹优先于首次连接记录。在 PAM 服务器页面或直连目标页面可以读取并固定当前指纹。' }),
     );
   };
-  mainEl.append(pageHead('主机指纹', 'PAM 网关的 SSH 主机指纹校验，防止中间人攻击。'), body);
+  mainEl.append(pageHead('主机指纹', 'PAM 网关和直连目标的 SSH 主机指纹校验，防止中间人攻击。'), body);
   load();
 }
 
@@ -1516,6 +1653,7 @@ function backups() {
                 const cfg = await api('GET', '/config');
                 S.saved = cfg.raw; S.draft = clone(cfg.raw); S.version = cfg.version;
                 S.restartNotice = res.applied.restartRequired;
+                await loadCreds();
                 await validateNow();
                 render();
                 toast('已恢复并应用', 'ok');
